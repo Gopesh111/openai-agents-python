@@ -18,6 +18,7 @@ from agents import (
     AgentBase,
     AgentHookContext,
     AgentHooks,
+    AgentToolInvocation,
     AgentToolStreamEvent,
     FunctionTool,
     MessageOutputItem,
@@ -51,6 +52,7 @@ from agents.agent_tool_state import (
     set_agent_tool_state_scope,
 )
 from agents.run_context import _ApprovalRecord
+from agents.run_internal.agent_runner_helpers import resolve_resumed_context
 from agents.run_state import CURRENT_SCHEMA_VERSION
 from agents.stream_events import AgentUpdatedStreamEvent, RawResponsesStreamEvent
 from agents.testing import ModelStep, ScriptedModel
@@ -4380,3 +4382,260 @@ async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) ->
     assert executed[1][2] is first_done.context_wrapper.usage
     inner_model.assert_complete()
     outer_model.assert_complete()
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "on_stream"])
+@pytest.mark.parametrize("override_context", [False, True], ids=["restored_context", "override"])
+@pytest.mark.asyncio
+async def test_agent_as_tool_extractor_preserves_agent_tool_invocation_after_runstate_json_resume(
+    streamed: bool,
+    override_context: bool,
+) -> None:
+    seen_contexts: list[dict[str, str]] = []
+    seen_tool_inputs: list[object] = []
+    seen_invocations: list[tuple[type[Any], AgentToolInvocation | None, Usage]] = []
+
+    @dataclasses.dataclass
+    class NestedParams:
+        input: str
+
+    @function_tool(needs_approval=True)
+    async def approve_action(ctx: RunContextWrapper[dict[str, str]], action: str) -> str:
+        seen_contexts.append(dict(ctx.context))
+        seen_tool_inputs.append(ctx.tool_input)
+        return f"approved:{action}"
+
+    nested_usage = Usage(requests=1, input_tokens=11, output_tokens=5, total_tokens=16)
+    nested_model = ScriptedModel()
+    nested_model.set_default_usage(nested_usage)
+    nested_model.extend(
+        [
+            [
+                get_function_tool_call(
+                    "approve_action", json.dumps({"action": "go"}), call_id="in-1"
+                )
+            ],
+            [get_text_message("nested-done")],
+        ]
+    )
+    nested_agent = Agent(name="nested_agent", model=nested_model, tools=[approve_action])
+
+    async def extractor(result: RunResult | RunResultStreaming) -> str:
+        seen_invocations.append(
+            (
+                type(result.context_wrapper),
+                result.agent_tool_invocation,
+                result.context_wrapper.usage,
+            )
+        )
+        return f"extracted:{result.final_output}"
+
+    async def on_stream(event: AgentToolStreamEvent) -> None:
+        del event
+
+    tool_arguments = json.dumps({"input": "hello"})
+    outer_model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("nested_tool", tool_arguments, call_id="outer-1")],
+            [get_text_message("outer-done")],
+        ]
+    )
+    outer = Agent(
+        name="outer_agent",
+        model=outer_model,
+        tools=[
+            nested_agent.as_tool(
+                tool_name="nested_tool",
+                tool_description="Run nested agent",
+                parameters=NestedParams,
+                custom_output_extractor=extractor,
+                on_stream=on_stream if streamed else None,
+            )
+        ],
+    )
+
+    paused = await Runner.run(outer, "start", context={"user": "original"})
+    assert len(paused.interruptions) == 1
+
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+    restored = await RunState.from_json(outer, state.to_json())
+
+    resumed_context_arg = {"user": "reviewer"} if override_context else None
+    resumed = await Runner.run(outer, restored, context=resumed_context_arg)
+
+    assert resumed.final_output == "outer-done"
+    assert resumed.interruptions == []
+    assert any(
+        isinstance(item, ToolCallOutputItem) and item.output == "extracted:nested-done"
+        for item in resumed.new_items
+    )
+    assert seen_contexts == [{"user": "reviewer"} if override_context else {"user": "original"}]
+    assert seen_tool_inputs == [{"input": "hello"}]
+    assert len(seen_invocations) == 1
+    wrapper_type, invocation, invocation_usage = seen_invocations[0]
+    assert issubclass(wrapper_type, ToolContext)
+    assert invocation == AgentToolInvocation(
+        tool_name="nested_tool",
+        tool_call_id="outer-1",
+        tool_arguments=tool_arguments,
+    )
+    assert invocation_usage is resumed.context_wrapper.usage
+    nested_model.assert_complete()
+    outer_model.assert_complete()
+
+
+@pytest.mark.asyncio
+async def test_nested_agent_as_tool_chain_preserves_agent_tool_invocation_after_json_resume() -> (
+    None
+):
+    seen_inner: list[AgentToolInvocation | None] = []
+    seen_middle: list[AgentToolInvocation | None] = []
+
+    @function_tool(needs_approval=True)
+    def leaf_tool(value: str) -> str:
+        return f"leaf:{value}"
+
+    inner_model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("leaf_tool", json.dumps({"value": "x"}), call_id="leaf-1")],
+            [get_text_message("inner-done")],
+        ]
+    )
+    inner = Agent(name="inner", model=inner_model, tools=[leaf_tool])
+
+    async def inner_extractor(result: RunResult | RunResultStreaming) -> str:
+        seen_inner.append(result.agent_tool_invocation)
+        return str(result.final_output)
+
+    inner_args = json.dumps({"input": "to-inner"})
+    middle_model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("inner_tool", inner_args, call_id="middle-1")],
+            [get_text_message("middle-done")],
+        ]
+    )
+    middle = Agent(
+        name="middle",
+        model=middle_model,
+        tools=[
+            inner.as_tool(
+                tool_name="inner_tool",
+                tool_description="Run inner",
+                custom_output_extractor=inner_extractor,
+            )
+        ],
+    )
+
+    async def middle_extractor(result: RunResult | RunResultStreaming) -> str:
+        seen_middle.append(result.agent_tool_invocation)
+        return str(result.final_output)
+
+    middle_args = json.dumps({"input": "to-middle"})
+    outer_model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("middle_tool", middle_args, call_id="outer-1")],
+            [get_text_message("outer-done")],
+        ]
+    )
+    outer = Agent(
+        name="outer",
+        model=outer_model,
+        tools=[
+            middle.as_tool(
+                tool_name="middle_tool",
+                tool_description="Run middle",
+                custom_output_extractor=middle_extractor,
+            )
+        ],
+    )
+
+    paused = await Runner.run(outer, "start")
+    assert len(paused.interruptions) == 1
+    restored = await RunState.from_json(outer, paused.to_state().to_json())
+    restored.approve(restored.get_interruptions()[0])
+
+    resumed = await Runner.run(outer, restored)
+    assert resumed.final_output == "outer-done"
+    assert resumed.interruptions == []
+    assert any(
+        isinstance(item, ToolCallOutputItem) and item.output == "middle-done"
+        for item in resumed.new_items
+    )
+    assert seen_inner == [
+        AgentToolInvocation(
+            tool_name="inner_tool",
+            tool_call_id="middle-1",
+            tool_arguments=inner_args,
+        )
+    ]
+    assert seen_middle == [
+        AgentToolInvocation(
+            tool_name="middle_tool",
+            tool_call_id="outer-1",
+            tool_arguments=middle_args,
+        )
+    ]
+    inner_model.assert_complete()
+    middle_model.assert_complete()
+    outer_model.assert_complete()
+
+
+def test_resolve_resumed_context_promotes_restored_wrapper_for_tool_context() -> None:
+    agent = Agent(name="unit-agent")
+    restored_wrapper = RunContextWrapper(context={"user": "original"})
+    restored_wrapper.tool_input = {"scoped": True}
+    restored_wrapper.turn_input = [{"role": "user", "content": "hi"}]
+    restored_usage = restored_wrapper.usage
+    restored_approvals = restored_wrapper._approvals
+    restored_approvals["needs_ok"] = _ApprovalRecord(approved=["1"])
+
+    state = RunState(
+        context=restored_wrapper,
+        original_input="hi",
+        starting_agent=agent,
+        max_turns=2,
+    )
+    tool_call = get_function_tool_call("nested_tool", '{"input": "hi"}', call_id="call-1")
+    assert isinstance(tool_call, ResponseFunctionToolCall)
+    run_config = RunConfig(model="gpt-4.1-mini")
+    override_tool_ctx = ToolContext(
+        context={"user": "reviewer"},
+        tool_name="nested_tool",
+        tool_call_id="call-1",
+        tool_arguments='{"input": "hi"}',
+        tool_call=tool_call,
+        tool_namespace="ns",
+        agent=agent,
+        run_config=run_config,
+    )
+
+    resolved = resolve_resumed_context(run_state=state, context=override_tool_ctx)
+
+    assert isinstance(resolved, ToolContext)
+    assert resolved is state._context
+    assert resolved.context == {"user": "reviewer"}
+    assert resolved.usage is restored_usage
+    assert resolved._approvals is restored_approvals
+    assert resolved._approvals["needs_ok"].approved == ["1"]
+    assert resolved.turn_input == [{"role": "user", "content": "hi"}]
+    assert resolved.tool_input == {"scoped": True}
+    assert resolved.tool_name == "nested_tool"
+    assert resolved.tool_call_id == "call-1"
+    assert resolved.tool_arguments == '{"input": "hi"}'
+    assert resolved.tool_call is tool_call
+    assert resolved.tool_namespace == "ns"
+    assert resolved.agent is agent
+    assert resolved.run_config is run_config
+
+    # Re-resolving when the restored wrapper is already a ToolContext updates .context in place.
+    second_override = ToolContext(
+        context={"user": "second"},
+        tool_name="other_tool",
+        tool_call_id="call-2",
+        tool_arguments="{}",
+    )
+    resolved_again = resolve_resumed_context(run_state=state, context=second_override)
+    assert resolved_again is resolved
+    assert resolved_again.context == {"user": "second"}
+    assert resolved_again.tool_call_id == "call-1"

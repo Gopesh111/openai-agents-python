@@ -22,6 +22,7 @@ from ..result import RunResult
 from ..run_config import ReasoningItemIdPolicy, RunConfig
 from ..run_context import RunContextWrapper, TContext
 from ..run_state import RunState
+from ..tool_context import ToolContext
 from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from ..tracing import Span
 from ..tracing.config import TracingConfig
@@ -387,10 +388,10 @@ def resolve_resumed_context(
     When an override is supplied, the restored ``RunContextWrapper`` stays
     authoritative. Only its application ``context`` value is replaced so
     run-owned wrapper state (approvals, usage, turn input, tool input, ...)
-    survives the override instead of being dropped by a fresh wrapper.
-    Nested ``Agent.as_tool()`` resumes should pass the parent application
-    context into ``Runner.run`` / ``Runner.run_streamed`` so this same path
-    applies there.
+    survives the override instead of being dropped by a fresh wrapper. When the
+    caller supplies a ``ToolContext`` (such as nested ``Agent.as_tool()``
+    resumes after ``RunState.from_json``) and the restored wrapper is not yet a
+    ``ToolContext``, promote it while preserving restored wrapper-owned state.
     """
     if context is not None:
         existing_context = run_state._context
@@ -398,6 +399,24 @@ def resolve_resumed_context(
             application_context = (
                 context.context if isinstance(context, RunContextWrapper) else context
             )
+            if isinstance(context, ToolContext) and not isinstance(existing_context, ToolContext):
+                promoted_context = cast(
+                    ToolContext[TContext],
+                    ToolContext.from_agent_context(
+                        existing_context,
+                        tool_call_id=context.tool_call_id,
+                        tool_call=context.tool_call,
+                        agent=context.agent,
+                        tool_name=context.tool_name,
+                        tool_arguments=context.tool_arguments,
+                        tool_namespace=context.tool_namespace,
+                        run_config=context.run_config,
+                    ),
+                )
+                promoted_context.context = application_context
+                set_agent_tool_state_scope(promoted_context, run_state._agent_tool_state_scope_id)
+                run_state._context = promoted_context
+                return promoted_context
             if existing_context is not context:
                 existing_context.context = application_context
             set_agent_tool_state_scope(existing_context, run_state._agent_tool_state_scope_id)
